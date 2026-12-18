@@ -1,0 +1,206 @@
+// /find：用一句模糊的話找回卡片（ADR 0008，2026-12-06 使用者同意）。假的 Notion、Telegram 與 VaultDO，不連網。
+import { runInDurableObject } from "cloudflare:test";
+import { env } from "cloudflare:workers";
+import { describe, expect, it } from "vitest";
+import { FIND_LIMIT, FIND_QUERY_MAX, FIND_WEAK_SCORE, findQuery, findText, hybridRank, keywordTerms } from "../src/core/find.ts";
+import { messageKind, parseUpdate } from "../src/core/message.ts";
+import { fallbackPlan } from "../src/quota-fallback.ts";
+import { BOT_COMMANDS, HELP_TEXT } from "../src/telegram.ts";
+
+const OWNER = 42;
+const START = 1800000000;
+const PEFT = { id: "1234abcd-0000-0000-0000-00000000beef", title: "Hugging Face PEFT 參數高效微調", category: "AI／工具",
+  tags: ["LLM", "微調"], score: 0.7134 };
+
+describe("/find 的文字", () => {
+  it("是指令，也列在說明與指令選單", () => {
+    expect(messageKind("/find 顯卡記憶體", [])).toBe("find");
+    expect(messageKind("/find@GleanerBot 顯卡記憶體", [])).toBe("find");
+    expect(BOT_COMMANDS.map(([c]) => c)).toContain("find");
+    expect(HELP_TEXT).toContain("/find");
+  });
+
+  it("查詢是指令後面的文字：去掉指令與 Bot 名稱、頭尾空白，太長時截斷", () => {
+    expect(findQuery("/find  怎麼用很少的顯卡記憶體訓練大模型 ")).toBe("怎麼用很少的顯卡記憶體訓練大模型");
+    expect(findQuery("/find@GleanerBot 微調\n大模型")).toBe("微調\n大模型");
+    expect(findQuery("/find")).toBe("");
+    expect(findQuery(`/find ${"字".repeat(FIND_QUERY_MAX + 10)}`)).toHaveLength(FIND_QUERY_MAX);
+  });
+
+  it("列出卡片的標題、分類、相似度與 Notion 連結，最像的在前", () => {
+    const text = findText("顯卡記憶體不夠", { kind: "cards", cards: [PEFT,
+      { id: "ffff0000ffff0000ffff0000ffff0000", title: "LoRA 原理", category: "AI／概念", tags: [], score: 0.6 }] });
+    expect(text).toContain("「顯卡記憶體不夠」");
+    expect(text).toContain("1. Hugging Face PEFT 參數高效微調（AI／工具，相似度 0.71）");
+    expect(text).toContain("https://www.notion.so/1234abcd00000000000000000000beef");
+    expect(text.indexOf("PEFT")).toBeLessThan(text.indexOf("LoRA"));
+    expect(text).toContain("2. LoRA 原理（AI／概念，相似度 0.60）");
+  });
+
+  it("命中關鍵字的卡片標「含關鍵字」，沒命中的不標", () => {
+    const text = findText("Discord", { kind: "cards", cards: [{ ...PEFT, score: 0.54, keyword: true },
+      { id: "ffff0000ffff0000ffff0000ffff0000", title: "LoRA 原理", category: "AI／概念", tags: [], score: 0.6, keyword: false }] });
+    expect(text).toContain("1. Hugging Face PEFT 參數高效微調（AI／工具，含關鍵字，相似度 0.54）");
+    expect(text).toContain("2. LoRA 原理（AI／概念，相似度 0.60）");
+  });
+
+  it("最像的卡片相似度也低於門檻時，提醒可能沒有相關卡片，仍列出結果", () => {
+    const weak = { ...PEFT, score: FIND_WEAK_SCORE - 0.01 };
+    expect(findText("腳踏車鍊條掉了怎麼修", { kind: "cards", cards: [weak] })).toContain("可能還沒有相關的卡片");
+    expect(findText("腳踏車鍊條掉了怎麼修", { kind: "cards", cards: [weak] })).toContain(weak.title);
+    expect(findText("顯卡記憶體不夠", { kind: "cards", cards: [PEFT] })).not.toContain("可能還沒有相關的卡片");
+  });
+
+  it("沒有卡片、沒有開啟、暫時不能用與失敗時各自說明", () => {
+    expect(findText("x", { kind: "cards", cards: [] })).toContain("還沒有算好向量的卡片");
+    expect(findText("x", { kind: "no_vault" })).toContain("卡片匯出");
+    expect(findText("x", { kind: "unavailable" })).toContain("Workers AI");
+    expect(findText("x", { kind: "failed" })).toContain("稍後再傳一次");
+  });
+
+  it("額度用完時和其他指令一樣說明暫時無法執行", () => {
+    expect(fallbackPlan("find", { now: START, timeZone: "Asia/Taipei" })?.text).toContain("暫時無法執行 /find");
+  });
+});
+
+describe("關鍵字混合排名（2026-12-08 使用者同意，ADR 0008 修訂）", () => {
+  // 向量都已正規化；query 向量是 [1, 0]，內積越大越像。
+  const vec = (x: number) => Float32Array.from([x, Math.sqrt(1 - x * x)]);
+  const q = vec(1);
+  const card = (id: string, title: string, text: string, x: number) => ({ id, title, text: `${title}
+${text}`, vector: vec(x) });
+  // RustCord 的向量排得很後面（單字查詢時常見），但標題有查詢的字。
+  const cards = [
+    card("a", "LoRA 原理", "低秩微調", 0.9),
+    card("b", "PEFT 參數高效微調", "省顯卡記憶體", 0.8),
+    card("c", "RustCord：Rust 寫的原生 Discord 用戶端", "不用 Electron", 0.1),
+    card("d", "Codewhale Rust 編程代理", "開源程式代理", 0.2),
+    card("e", "聊天軟體比較", "內文提到 discord 的語音頻道", 0.15),
+  ];
+
+  it("查詢拆成關鍵字：英文不分大小寫，標點與空白分開，一個字的不算", () => {
+    expect(keywordTerms("Discord")).toEqual(["discord"]);
+    expect(keywordTerms(" Rust，Discord  的 x ")).toEqual(["rust", "discord"]);
+    expect(keywordTerms("怎麼用很少的顯卡記憶體訓練大模型")).toEqual(["怎麼用很少的顯卡記憶體訓練大模型"]);
+    expect(keywordTerms("RUST rust")).toEqual(["rust"]);
+  });
+
+  it("標題或內文有關鍵字的卡片排到前面，標題比內文優先", () => {
+    const found = hybridRank(q, "Discord", cards, 3);
+    expect(found.map((c) => c.id)).toEqual(["c", "e", "a"]);
+    expect(found[0].keyword).toBe(true);
+    expect(found[2].keyword).toBe(false);
+    // 顯示的仍是向量相似度。
+    expect(found[0].score).toBeCloseTo(0.1, 5);
+  });
+
+  it("同時有兩個關鍵字的卡片排第一", () => {
+    expect(hybridRank(q, "Rust Discord", cards, 5)[0].id).toBe("c");
+    expect(hybridRank(q, "rust", cards, 5).slice(0, 2).map((c) => c.id).sort()).toEqual(["c", "d"]);
+  });
+
+  it("沒有卡片含關鍵字時（模糊的一句話），順序和只用向量相同", () => {
+    expect(hybridRank(q, "怎麼用很少的顯卡記憶體訓練大模型", cards, 5).map((c) => c.id)).toEqual(["a", "b", "d", "e", "c"]);
+  });
+
+  it("太常見的字（超過四分之一的卡片都有）不加分", () => {
+    const many = Array.from({ length: 8 }, (_, i) => card(`m${i}`, `AI 工具 ${i}`, "", 0.5 - i * 0.01));
+    const pool = [...many, card("top", "向量資料庫", "不用自己架", 0.9)];
+    expect(hybridRank(q, "AI 向量", pool, 1)[0].id).toBe("top");
+    expect(hybridRank(q, "AI", pool, 9)[0].id).toBe("top");
+  });
+
+  it("有關鍵字命中的第一名不提醒「可能沒有相關卡片」", () => {
+    const weak = { ...PEFT, score: FIND_WEAK_SCORE - 0.1 };
+    expect(findText("Discord", { kind: "cards", cards: [{ ...weak, keyword: true }] })).not.toContain("可能還沒有相關的卡片");
+    expect(findText("Discord", { kind: "cards", cards: [weak] })).toContain("可能還沒有相關的卡片");
+  });
+});
+
+class FakeNotion {
+  token = "fake-token";
+  source = "fake-source";
+  async probe() {}
+}
+class FakeTelegram {
+  token = "fake-telegram-token";
+  sent: Array<{ chat: number; text: string; replyTo?: number }> = [];
+  async send(chat: number, text: string, replyTo?: number) { this.sent.push({ chat, text, replyTo }); return 900 + this.sent.length; }
+  async edit(_chat: number, _text: string, messageId: number) { return messageId; }
+  async notify() { return 800; }
+}
+class FakeVault {
+  queries: Array<{ text: string; limit: number; keywords?: boolean }> = [];
+  result: { cards: typeof PEFT[] } | null = { cards: [PEFT] };
+  error: Error | null = null;
+  async similarCards(text: string, limit: number, options?: { keywords?: boolean }) {
+    this.queries.push({ text, limit, keywords: options?.keywords });
+    if (this.error) throw this.error;
+    return this.result;
+  }
+  async exportNow() { return { ready: true, missing: [], retriedImages: 0 }; }
+  async stats() { return { ready: true, missing: [], cards: 0, pending: 0, degraded: 0, failed: 0, lastScanAt: null }; }
+  async exportProgress() { return null; }
+}
+
+async function setup({ vault = true } = {}) {
+  const telegram = new FakeTelegram();
+  const fake = new FakeVault();
+  const stub = env.INBOX.get(env.INBOX.newUniqueId());
+  const clock = { now: START };
+  await runInDurableObject(stub, (instance) => {
+    Object.assign(instance, { notion: new FakeNotion(), telegram, vault: vault ? fake : null, owner: OWNER, clock: () => clock.now });
+  });
+  let n = 1;
+  return {
+    telegram, vault: fake,
+    async share(text: string) {
+      const id = n++;
+      const update = { update_id: id, message: { message_id: id, date: 1700000000, from: { id: OWNER },
+        chat: { id: OWNER, type: "private" }, text } };
+      const { share } = await parseUpdate(update, OWNER, START);
+      await stub.ingest(id, share, new Date(START * 1000).toISOString());
+      for (let i = 0; i < 10; i++) {
+        const at = await runInDurableObject(stub, (_i, state) => state.storage.getAlarm());
+        if (at === null || at > clock.now * 1000) break;
+        await runInDurableObject(stub, (instance) => instance.alarm());
+      }
+      return telegram.sent.find((s) => s.replyTo === id)?.text;
+    },
+  };
+}
+
+describe("/find", () => {
+  it("把查詢交給 VaultDO 找最像的卡片，回覆列出卡片", async () => {
+    const t = await setup();
+    const text = await t.share("/find 怎麼用很少的顯卡記憶體訓練大模型");
+    expect(t.vault.queries).toEqual([{ text: "怎麼用很少的顯卡記憶體訓練大模型", limit: FIND_LIMIT, keywords: true }]);
+    expect(text).toContain("Hugging Face PEFT 參數高效微調");
+    expect(text).toContain("https://www.notion.so/1234abcd00000000000000000000beef");
+  });
+
+  it("沒有查詢文字時說明用法，不呼叫 VaultDO", async () => {
+    const t = await setup();
+    const text = await t.share("/find");
+    expect(t.vault.queries).toEqual([]);
+    expect(text).toContain("/find 怎麼用很少的顯卡記憶體訓練大模型");
+  });
+
+  it("Workers AI 沒開或額度快用完（VaultDO 回 null）時說明暫時不能搜尋", async () => {
+    const t = await setup();
+    t.vault.result = null;
+    expect(await t.share("/find 微調")).toContain("Workers AI");
+  });
+
+  it("VaultDO 失敗時回覆稍後再試，不卡住其他回覆", async () => {
+    const t = await setup();
+    t.vault.error = new Error("invalid_embedding");
+    expect(await t.share("/find 微調")).toContain("稍後再傳一次");
+    expect(await t.share("/help")).toContain("/find");
+  });
+
+  it("沒有開啟卡片匯出（沒有 VaultDO）時說明沒有卡片向量", async () => {
+    const t = await setup({ vault: false });
+    expect(await t.share("/find 微調")).toContain("卡片匯出");
+  });
+});
